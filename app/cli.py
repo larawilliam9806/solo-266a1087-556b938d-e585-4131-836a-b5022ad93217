@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
 from .engine import (
     DirectoryNotFound,
     InvalidLayer,
     NotADirectory,
+    RollbackError,
+    build_rollback_layer,
     merge_layers,
     parse_layout,
     write_directory_tar,
@@ -44,6 +45,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="basename",
         help="Archive naming: basename (default), relative/contents, full/absolute.",
     )
+    p.add_argument(
+        "--rollback-retain",
+        "-r",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Instead of extracting, build a read-only rollback overlay layer "
+            "that restores the target directory to its state after only the "
+            "bottom N layers (0..number of layers)."
+        ),
+    )
     return p
 
 
@@ -55,12 +68,23 @@ def main(argv: list[str] | None = None) -> int:
 
     layout = parse_layout(args.layout)
     try:
-        model = merge_layers(args.layer)
-        if args.out == "-":
-            stats = write_directory_tar(model, args.dir, sys.stdout.buffer, layout)
+        if args.rollback_retain is not None:
+            if args.out == "-":
+                stats = build_rollback_layer(
+                    args.layer, args.rollback_retain, args.dir, sys.stdout.buffer
+                )
+            else:
+                with open(args.out, "wb") as fh:
+                    stats = build_rollback_layer(
+                        args.layer, args.rollback_retain, args.dir, fh
+                    )
         else:
-            with open(args.out, "wb") as fh:
-                stats = write_directory_tar(model, args.dir, fh, layout)
+            model = merge_layers(args.layer)
+            if args.out == "-":
+                stats = write_directory_tar(model, args.dir, sys.stdout.buffer, layout)
+            else:
+                with open(args.out, "wb") as fh:
+                    stats = write_directory_tar(model, args.dir, fh, layout)
     except DirectoryNotFound as exc:
         print(f"not found: {exc.path or '/'}", file=sys.stderr)
         return 3
@@ -70,12 +94,24 @@ def main(argv: list[str] | None = None) -> int:
     except InvalidLayer as exc:
         print(f"invalid layer: {exc}", file=sys.stderr)
         return 5
+    except RollbackError as exc:
+        print(f"rollback error: {exc}", file=sys.stderr)
+        return 6
 
-    print(
-        f"wrote {stats['members']} members "
-        f"({stats['hardlinks']} hardlinks) layout={stats['layout']}",
-        file=sys.stderr,
-    )
+    if args.rollback_retain is not None:
+        print(
+            f"rollback layer: {stats['members']} members "
+            f"({stats['whiteouts']} white-outs, {stats['hardlinks']} hard links, "
+            f"{stats['regular_primaries']} byte carriers), retain="
+            f"{stats['retain']}/{stats['total_layers']}, target={stats['target']}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"wrote {stats['members']} members "
+            f"({stats['hardlinks']} hardlinks) layout={stats['layout']}",
+            file=sys.stderr,
+        )
     return 0
 
 

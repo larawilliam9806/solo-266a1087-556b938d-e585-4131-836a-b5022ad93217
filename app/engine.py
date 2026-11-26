@@ -25,10 +25,15 @@ import os
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 WHITEOUT_PREFIX = ".wh."
 OPAQUE_BASENAME = ".wh..wh..opq"
+
+# GNU tar white-out entry type (tarfile exposes no named constant for it).
+# Rollback layers emit real white-out typed members so that unpackers remove
+# the target before subsequent members are applied.
+WHITEOUT_TYPE = b"w"
 
 # PAX / SCHILY xattr variants used by some tools to mark opaque directories.
 OPAQUE_XATTR_KEYS = (
@@ -207,6 +212,13 @@ class Node:
 
     Several :class:`Entry` paths may reference the same Node -- that is the
     hard-link cluster.
+
+    ``origin`` identifies the tar member that first created the node's bytes
+    as ``(layer_id, header_offset, data_offset, size, member_path)``, where
+    ``layer_id`` defaults to the layer's position in the ordered stack.  It is
+    stable across independent merges of the same ordered inputs, which lets
+    the rollback logic decide whether a path in the *current* image still
+    points at the very same inode it had in the *old* (truncated) image.
     """
 
     id: int
@@ -218,6 +230,7 @@ class Node:
     gid: int = 0
     uname: str = ""
     gname: str = ""
+    origin: Optional[tuple] = None
 
 
 @dataclass
@@ -420,9 +433,20 @@ def _resolve_hardlink(
     return None, (candidates[0] if candidates else None)
 
 
-def _process_layer(model: MergedLayers, index: int, layer_path: Path) -> None:
+def _process_layer(
+    model: MergedLayers,
+    index: int,
+    layer_path: Path,
+    layer_id: Optional[object] = None,
+) -> None:
     if not layer_path.exists():
         raise InvalidLayer(f"layer file missing: {layer_path}")
+
+    # Stable identity of this layer across independent merges.  Defaulting to
+    # the stack position means the same ordered inputs always produce the same
+    # node origins even when the files live at different filesystem paths.
+    if layer_id is None:
+        layer_id = index
 
     plain = _is_plain_tar(layer_path)
     try:
@@ -439,6 +463,22 @@ def _process_layer(model: MergedLayers, index: int, layer_path: Path) -> None:
                     continue
 
                 base = base_name(path)
+
+                # ---- Explicit white-out typed members (GNU 'w') ----------
+                if getattr(ti, "type", None) == WHITEOUT_TYPE:
+                    _ensure_parent_dirs(model, path, index)
+                    if base == OPAQUE_BASENAME:
+                        _apply_opaque(model, parent_path(path), index)
+                    else:
+                        deleted = base[len(WHITEOUT_PREFIX):] if base.startswith(
+                            WHITEOUT_PREFIX
+                        ) else base
+                        _apply_whiteout(
+                            model,
+                            normalize_path(join_path(parent_path(path), deleted)),
+                            index,
+                        )
+                    continue
 
                 # ---- OCI / AUFS white-out markers -----------------------
                 if base == OPAQUE_BASENAME:
@@ -479,9 +519,20 @@ def _process_layer(model: MergedLayers, index: int, layer_path: Path) -> None:
                 if ti.isreg():
                     blob = _blob_for_regular(model, ti, layer_path, plain, tf)
                     meta = _meta_kwargs(ti, DEFAULT_FILE_MODE)
+                    # Stable identity of the source member across separate
+                    # merges of the same ordered layer files: stack position +
+                    # in-tar offsets (+ name/size to guard collisions).
+                    origin = (
+                        layer_id,
+                        int(getattr(ti, "offset", 0) or 0),
+                        int(getattr(ti, "offset_data", 0) or 0),
+                        int(ti.size or 0),
+                        path,
+                    )
                     node = model.new_node(
                         blob=blob,
                         size=int(ti.size),
+                        origin=origin,
                         **meta,
                     )
                     model.entries[path] = Entry(
@@ -580,11 +631,21 @@ def _finalize(model: MergedLayers) -> None:
         _ensure_parent_dirs(model, path, model.entries[path].layer)
 
 
-def merge_layers(layer_paths: Sequence[str | os.PathLike[str]]) -> MergedLayers:
-    """Merge ordered uncompressed layer tars (bottom first, top last)."""
+def merge_layers(
+    layer_paths: Sequence[str | os.PathLike[str]],
+    layer_ids: Optional[Sequence[object]] = None,
+) -> MergedLayers:
+    """Merge ordered uncompressed layer tars (bottom first, top last).
+
+    ``layer_ids`` optionally overrides the identity used for node origins; by
+    default the layer's position in the stack is used, so two merges of the
+    same ordered inputs yield comparable node identities regardless of where
+    the tar files happen to live on disk.
+    """
     model = MergedLayers(layer_count=len(layer_paths))
     for index, raw_path in enumerate(layer_paths):
-        _process_layer(model, index, Path(raw_path))
+        layer_id = layer_ids[index] if layer_ids is not None else None
+        _process_layer(model, index, Path(raw_path), layer_id=layer_id)
     _finalize(model)
     return model
 
@@ -870,3 +931,460 @@ def export_to_bytes(
     buf = io.BytesIO()
     stats = write_directory_tar(model, directory, buf, layout=layout)
     return buf.getvalue(), stats, model
+
+
+# ---------------------------------------------------------------------------
+# Rollback layer generation
+# ---------------------------------------------------------------------------
+#
+# Scenario: a new image misconfigures a directory; ops want to overlay *one
+# extra* tar layer on top of the complete new-image stack so that a chosen
+# directory looks exactly like it did after only the bottom ``retain`` layers,
+# while everything outside the directory keeps using the full stack.
+#
+# Rollback semantics (see README):
+#   * paths that did not exist in the old view are removed with white-outs;
+#   * directories / file contents / hard-link relations inside the target are
+#     restored to the old (retained-layers) state;
+#   * a current-view path still bound to the *same old inode* is kept as the
+#     hard-link anchor for its old cluster -- no bytes are written for it;
+#   * old file bytes are materialised at most once per hard-link cluster and
+#     only when no reusable anchor path exists.
+#
+# The generated archive is a normal *overlay* layer (root-relative member
+# names, OCI ``.wh.`` markers, hard links whose linkname may point anywhere in
+# the merged rootfs); it is not meant to be extracted standalone.
+
+
+class RollbackError(ExtractionError):
+    """Base class for rollback request failures."""
+
+    code = "rollback_failed"
+
+    def __init__(self, message: str, path: Optional[str] = None):
+        super().__init__(message)
+        self.path = path
+
+
+class InvalidRollbackTarget(RollbackError):
+    """Target path is empty/root or otherwise unacceptable."""
+
+    code = "invalid_rollback_target"
+
+
+class InvalidRetainCount(RollbackError):
+    """The retain-from-bottom layer count is out of range."""
+
+    code = "invalid_retain_count"
+
+
+class ParentUnavailable(RollbackError):
+    """The target's parent directory is not a directory in the current image."""
+
+    code = "parent_unavailable"
+
+
+class UnsupportedEntryType(RollbackError):
+    """An entry inside the target scope cannot be represented in a rollback."""
+
+    code = "unsupported_entry_type"
+
+
+# Entry kinds the task guarantees we may process inside the target scope.
+_ROLLBACK_KINDS = frozenset({"dir", "file"})
+
+
+def _same_inode(node_a: Optional[Node], node_b: Optional[Node]) -> bool:
+    """True when two nodes describe the same source tar member/inode."""
+    if node_a is None or node_b is None:
+        return False
+    if node_a.origin is not None and node_b.origin is not None:
+        return node_a.origin == node_b.origin
+    return node_a is node_b
+
+
+@dataclass
+class _RollbackFile:
+    """One old-view file path to restore inside the rollback layer."""
+
+    path: str
+    entry: Entry
+    linkname: Optional[str] = None  # set => LNKTYPE member; None => regular
+    carries_bytes: bool = False
+
+
+@dataclass
+class RollbackPlan:
+    """Materialised description of the rollback layer to write."""
+
+    target: str
+    retain: int
+    total_layers: int
+    whiteouts: List[str] = field(default_factory=list)
+    directories: List[Entry] = field(default_factory=list)
+    files: List[_RollbackFile] = field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.whiteouts or self.directories or self.files)
+
+    @property
+    def byte_carriers(self) -> int:
+        return sum(1 for f in self.files if f.carries_bytes)
+
+    @property
+    def hardlink_members(self) -> int:
+        return sum(1 for f in self.files if f.linkname is not None)
+
+
+def _subtree(entries: Dict[str, Entry], target: str) -> Dict[str, Entry]:
+    prefix = target + "/"
+    return {p: e for p, e in entries.items() if p == target or p.startswith(prefix)}
+
+
+def _reachable(scope: Dict[str, Entry], target: str) -> set:
+    """Paths actually visible from ``target`` when descending through dirs.
+
+    A path whose ancestor is (in this view) not a directory is stored in the
+    merged model but would be hidden by a real overlay filesystem -- e.g. a
+    directory replaced by a regular file.  Such shadowed descendants must be
+    treated as absent for the purpose of planning the rollback.
+    """
+    root = scope.get(target)
+    if root is None:
+        return set()
+
+    reachable = {target}
+    if root.kind != "dir":
+        return reachable
+
+    # Only directory entries can make their descendants reachable.
+    reachable_dirs = {target}
+    prefix = target + "/"
+    for path in sorted(scope):
+        if not path.startswith(prefix):
+            continue
+        ancestor = parent_path(path)
+        if ancestor not in reachable_dirs:
+            continue
+        entry = scope[path]
+        reachable.add(path)
+        if entry.kind == "dir":
+            reachable_dirs.add(path)
+    return reachable
+
+
+def _path_is_reachable(entries: Dict[str, Entry], path: str) -> bool:
+    """Whether ``path`` is visible in the merged view (all ancestors dirs)."""
+    parts = path.split("/")
+    for i in range(1, len(parts)):
+        ancestor = "/".join(parts[:i])
+        entry = entries.get(ancestor)
+        if entry is None or entry.kind != "dir":
+            return False
+    return True
+
+
+def _check_supported(scope: Dict[str, Entry], view_name: str, target: str) -> None:
+    for path in sorted(scope):
+        kind = scope[path].kind
+        if kind not in _ROLLBACK_KINDS:
+            label = {
+                "symlink": "symbolic link",
+                "char": "character device",
+                "block": "block device",
+                "fifo": "fifo",
+                "hardlink-pending": "dangling hard link",
+            }.get(kind, kind)
+            raise UnsupportedEntryType(
+                f"{view_name} view contains a {label} at {path!r} inside target "
+                f"{target!r}; rollback only supports directories, regular files "
+                "and hard links to files already present",
+                path,
+            )
+
+
+def plan_rollback(
+    current: MergedLayers,
+    old: MergedLayers,
+    retain: int,
+    directory: Optional[str],
+) -> RollbackPlan:
+    """Compute the members of the rollback layer between two merged views.
+
+    ``current`` is the merge of every uploaded layer (the new image); ``old``
+    is the merge of the bottom ``retain`` layers only (the state to restore).
+    """
+    target = normalize_path(directory)
+    if not target:
+        raise InvalidRollbackTarget(
+            "rollback target must be a non-root directory path", target
+        )
+
+    total = current.layer_count
+    if not isinstance(retain, int) or isinstance(retain, bool) or not (0 <= retain <= total):
+        raise InvalidRetainCount(
+            f"retain must be an integer between 0 and {total} (the number of "
+            f"uploaded layers), got {retain!r}",
+            target,
+        )
+    if old.layer_count != retain:
+        raise InvalidRetainCount(
+            f"old view was built from {old.layer_count} layers but retain={retain}",
+            target,
+        )
+
+    # The target's parent must be a usable directory in the *current* image,
+    # otherwise the rollback layer has nowhere to place its markers/entries.
+    parent = parent_path(target)
+    if parent:
+        parent_entry = current.entries.get(parent)
+        if parent_entry is None or parent_entry.kind != "dir":
+            what = "does not exist" if parent_entry is None else "is not a directory"
+            raise ParentUnavailable(
+                f"parent directory {parent!r} of target {target!r} {what} in the "
+                "current image",
+                parent,
+            )
+
+    old_scope = _subtree(old.entries, target)
+    cur_scope = _subtree(current.entries, target)
+    _check_supported(old_scope, "old (retained)", target)
+    _check_supported(cur_scope, "current", target)
+    cur_reachable = _reachable(cur_scope, target)
+
+    plan = RollbackPlan(target=target, retain=retain, total_layers=total)
+
+    # ---- 1) white-outs: visible current subtree entries absent from the old
+    #         view, or replaced by an entry of a different kind. Minimised to
+    #         the highest path per removed subtree. Entries shadowed behind a
+    #         type-changed ancestor are already covered by that white-out.
+    removed: List[str] = []
+    for path in sorted(cur_reachable):
+        old_entry = old_scope.get(path)
+        cur_entry = cur_scope[path]
+        if old_entry is None or old_entry.kind != cur_entry.kind:
+            removed.append(path)
+    removed.sort()
+
+    minimal: List[str] = []
+    for path in removed:
+        if any(path != r and path.startswith(r + "/") for r in removed):
+            continue
+        minimal.append(path)
+
+    for path in minimal:
+        marker = join_path(parent_path(path), WHITEOUT_PREFIX + base_name(path))
+        plan.whiteouts.append(marker)
+
+    # ---- 2) directories to (re)create from the old view ----------------
+    for path in sorted(old_scope):
+        entry = old_scope[path]
+        if entry.kind != "dir":
+            continue
+        if path not in cur_reachable:
+            plan.directories.append(entry)
+
+    # ---- 3) files grouped by old inode (hard-link clusters) ------------
+    clusters: Dict[int, List[Entry]] = {}
+    for path in sorted(old_scope):
+        entry = old_scope[path]
+        if entry.kind == "file" and entry.node is not None:
+            clusters.setdefault(entry.node.id, []).append(entry)
+
+    for node_id in sorted(clusters):
+        members = clusters[node_id]
+        old_node = members[0].node
+
+        # Reusable anchors: *visible* current-view paths still bound to the
+        # old inode. Prefer a path inside the target so the cluster stays
+        # self-contained; fall back to any surviving path (including outside
+        # the target, which is always reachable by definition of the model).
+        inner_anchors = sorted(
+            e.path
+            for e in members
+            if e.path in cur_reachable
+            and (cur := current.entries.get(e.path)) is not None
+            and cur.kind == "file"
+            and _same_inode(cur.node, old_node)
+        )
+        anchor: Optional[str] = None
+        if inner_anchors:
+            anchor = inner_anchors[0]
+        else:
+            outer = sorted(
+                p
+                for p, entry in current.entries.items()
+                if entry.kind == "file"
+                and _same_inode(entry.node, old_node)
+                and _path_is_reachable(current.entries, p)
+            )
+            if outer:
+                anchor = outer[0]
+
+        if anchor is not None:
+            # Keep every surviving same-inode path untouched; every other old
+            # path is restored as a hard link to the anchor. No file bytes are
+            # written. A live, visible anchor needs no member at all -- the
+            # lower layers already provide its inode; an anchor that is itself
+            # shadowed gets a self-named link so an unpacker materialising only
+            # archive members still recreates the cluster.
+            for entry in members:
+                cur_entry = current.entries.get(entry.path)
+                alive = (
+                    entry.path in cur_reachable
+                    and cur_entry is not None
+                    and cur_entry.kind == "file"
+                    and _same_inode(cur_entry.node, old_node)
+                )
+                if alive:
+                    continue
+                # The path exists in the current image but holds different
+                # content: the old file must be white-out first, otherwise the
+                # surviving member would block the replacement hard link.
+                if entry.path in cur_reachable:
+                    plan.whiteouts.append(
+                        join_path(
+                            parent_path(entry.path),
+                            WHITEOUT_PREFIX + base_name(entry.path),
+                        )
+                    )
+                plan.files.append(
+                    _RollbackFile(path=entry.path, entry=entry, linkname=anchor)
+                )
+            continue
+
+        # No reusable path anywhere: write the old bytes exactly once, then
+        # hard-link the remaining aliases of the same cluster to it.
+        ordered = sorted(members, key=lambda e: e.path)
+        primary = ordered[0]
+        plan.files.append(
+            _RollbackFile(
+                path=primary.path,
+                entry=primary,
+                linkname=None,
+                carries_bytes=True,
+            )
+        )
+        for entry in ordered[1:]:
+            plan.files.append(
+                _RollbackFile(
+                    path=entry.path,
+                    entry=entry,
+                    linkname=primary.path,
+                )
+            )
+
+    return plan
+
+
+def _rollback_tarinfo(name: str, entry: Entry) -> tarfile.TarInfo:
+    ti = tarfile.TarInfo(name=name)
+    ti.mtime = int(entry.mtime or 0)
+    ti.uid = entry.uid
+    ti.gid = entry.gid
+    ti.uname = entry.uname or ""
+    ti.gname = entry.gname or ""
+    ti.mode = entry.mode or DEFAULT_FILE_MODE
+    return ti
+
+
+def write_rollback_tar(
+    current: MergedLayers,
+    old: MergedLayers,
+    retain: int,
+    directory: Optional[str],
+    output: BinaryIO,
+) -> dict:
+    """Stream the rollback overlay layer for ``directory`` into ``output``."""
+    plan = plan_rollback(current, old, retain, directory)
+
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        # White-outs first: removed entries disappear before anything is
+        # (re)created beneath their former parent directories. Emitted as real
+        # GNU white-out typed members (type 'w') so that both overlay-aware
+        # unpackers and this engine's own reader honour the removal ordering.
+        for marker in plan.whiteouts:
+            ti = tarfile.TarInfo(name=marker)
+            ti.type = WHITEOUT_TYPE
+            ti.size = 0
+            ti.mode = 0o644
+            tar.addfile(ti)
+
+        # Recreated directories.
+        for entry in plan.directories:
+            ti = _rollback_tarinfo(entry.path, entry)
+            ti.type = tarfile.DIRTYPE
+            tar.addfile(ti)
+
+        # Byte-carrying regular members, one per cluster that lost every
+        # inode path in the current image.
+        primaries = [f for f in plan.files if f.carries_bytes]
+        for item in primaries:
+            node = item.entry.node
+            assert node is not None
+            ti = _rollback_tarinfo(item.path, item.entry)
+            ti.type = tarfile.REGTYPE
+            ti.size = node.size
+            ti.mode = node.mode or ti.mode
+            ti.mtime = node.mtime or ti.mtime
+            ti.uid = node.uid
+            ti.gid = node.gid
+            ti.uname = node.uname
+            ti.gname = node.gname
+            tar.addfile(ti, node.blob.open_reader())
+
+        # Hard links last, after every primary / pre-existing anchor.
+        for item in plan.files:
+            if item.linkname is None:
+                continue
+            ti = _rollback_tarinfo(item.path, item.entry)
+            ti.type = tarfile.LNKTYPE
+            ti.linkname = item.linkname
+            ti.size = 0
+            tar.addfile(ti)
+
+    return {
+        "target": plan.target,
+        "retain": plan.retain,
+        "total_layers": plan.total_layers,
+        "members": (
+            len(plan.whiteouts)
+            + len(plan.directories)
+            + len(plan.files)
+        ),
+        "whiteouts": len(plan.whiteouts),
+        "directories": len(plan.directories),
+        "regular_primaries": plan.byte_carriers,
+        "hardlinks": plan.hardlink_members,
+        "empty": plan.is_empty,
+    }
+
+
+def build_rollback_layer(
+    layer_paths: Sequence[str | os.PathLike[str]],
+    retain: int,
+    directory: Optional[str],
+    output: BinaryIO,
+) -> dict:
+    """Merge the full stack and its truncated bottom, then emit the rollback.
+
+    Both merges are independent so the stored session layers are never
+    mutated -- the endpoint is read-only with respect to the session.
+    """
+    paths = [str(p) for p in layer_paths]
+    total = len(paths)
+    if not isinstance(retain, int) or isinstance(retain, bool) or not (0 <= retain <= total):
+        target = normalize_path(directory)
+        raise InvalidRetainCount(
+            f"retain must be an integer between 0 and {total}, got {retain!r}",
+            target or None,
+        )
+
+    current = merge_layers(paths, layer_ids=list(range(total)))
+    old = merge_layers(paths[:retain], layer_ids=list(range(retain)))
+    try:
+        return write_rollback_tar(current, old, retain, directory, output)
+    finally:
+        current.close()
+        old.close()

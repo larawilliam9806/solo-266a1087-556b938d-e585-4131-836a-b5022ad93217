@@ -44,7 +44,9 @@ from .engine import (
     DirectoryNotFound,
     InvalidLayer,
     NotADirectory,
+    RollbackError,
     default_archive_name,
+    build_rollback_layer,
     merge_layers,
     parse_layout,
     write_directory_tar,
@@ -103,6 +105,18 @@ LAYOUT_KEYS = ("layout", "arc_layout", "arcname", "arcname_layout", "structure",
 SESSION_KEYS = ("session_id", "session", "sid", "token", "id")
 COMPRESS_KEYS = ("compress", "compression", "format", "archive_format")
 LAYER_CONTAINER_KEYS = ("layers", "files", "tars", "archives", "images", "data")
+# Number of bottom layers to keep when building a rollback layer.
+RETAIN_KEYS = (
+    "retain",
+    "retain_layers",
+    "retain_count",
+    "keep",
+    "keep_layers",
+    "bottom_layers",
+    "layers_to_keep",
+    "from_bottom",
+    "depth",
+)
 
 app = FastAPI(
     title="Container Layer Directory Extractor",
@@ -474,6 +488,11 @@ SERVICE_DOC = {
             "POST /sessions/{session_id}/layers  (ordered multipart files)",
             "GET  /sessions/{session_id}/download?path=/etc/nginx",
         ],
+        "rollback": (
+            "GET/POST /sessions/{session_id}/rollback?path=/etc/nginx&retain=2 "
+            "-> read-only overlay tar restoring that directory to the state "
+            "after the bottom 2 layers"
+        ),
         "layouts": ["basename (default: nginx/...)", "relative|contents (... files directly)", "full|absolute (etc/nginx/...)"],
     },
 }
@@ -640,6 +659,151 @@ async def _session_extract(sid: str, request: Request) -> Response:
 @app.get("/sessions/{sid}/tar")
 async def session_extract(sid: str, request: Request) -> Response:
     return await _session_extract(sid, request)
+
+
+# ---------------------------------------------------------------------------
+# Rollback layer download (read-only overlay layer for one directory)
+# ---------------------------------------------------------------------------
+
+def _parse_retain(raw: Any, total: int) -> int:
+    if raw is None or str(raw).strip() == "":
+        raise RollbackError(
+            "missing required 'retain' parameter: number of bottom layers to keep",
+            None,
+        )
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except (TypeError, ValueError) as exc:
+        raise RollbackError(f"'retain' must be an integer, got {text!r}", None) from exc
+    if not (0 <= value <= total):
+        raise RollbackError(
+            f"'retain' must be between 0 and {total} (the session has "
+            f"{total} layers), got {value}",
+            None,
+        )
+    return value
+
+
+async def _rollback_params(request: Request) -> tuple[Optional[str], Optional[str]]:
+    """Collect (target directory, retain) from query, JSON or form body."""
+    directory = _first_key(request.query_params, PATH_KEYS)
+    retain_raw = _first_key(request.query_params, RETAIN_KEYS)
+
+    content_type = request.headers.get("content-type", "").lower()
+    if "json" in content_type:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                directory = directory or _first_key(body, PATH_KEYS)
+                retain_raw = retain_raw or _first_key(body, RETAIN_KEYS)
+        except Exception:
+            pass
+    elif "form" in content_type or "urlencoded" in content_type:
+        try:
+            form = await request.form()
+            directory = directory or _first_key(form, PATH_KEYS)
+            retain_raw = retain_raw or _first_key(form, RETAIN_KEYS)
+        except Exception:
+            pass
+    return directory, retain_raw
+
+
+def _execute_rollback(sid: str, directory: Optional[str], retain_raw: Any) -> Response:
+    if not _valid_sid(sid) or not _session_path(sid).is_dir():
+        return _error_response(404, "session_not_found", f"unknown session: {sid}", None)
+
+    layer_paths = _session_layers(sid)
+    if not layer_paths:
+        return _error_response(
+            400, "no_layers", "session has no uploaded layers", directory
+        )
+
+    total = len(layer_paths)
+    try:
+        retain = _parse_retain(retain_raw, total)
+    except RollbackError as exc:
+        return _error_response(400, "invalid_retain_count", str(exc), directory)
+
+    out_fd, out_name = tempfile.mkstemp(
+        prefix="rollback-", suffix=".tar", dir=str(TMP_DIR)
+    )
+    try:
+        with os.fdopen(out_fd, "wb") as raw:
+            stats = build_rollback_layer(
+                [str(p) for p in layer_paths], retain, directory, raw
+            )
+    except RollbackError as exc:
+        try:
+            os.unlink(out_name)
+        except OSError:
+            pass
+        return _error_response(
+            400,
+            getattr(exc, "code", "rollback_failed") or "rollback_failed",
+            str(exc),
+            getattr(exc, "path", None) or directory,
+        )
+    except InvalidLayer as exc:
+        try:
+            os.unlink(out_name)
+        except OSError:
+            pass
+        return _error_response(400, "invalid_layer", str(exc), directory)
+    except Exception as exc:  # defensive: always return JSON, never a bare 500
+        try:
+            os.unlink(out_name)
+        except OSError:
+            pass
+        return _error_response(500, "rollback_failed", repr(exc), directory)
+
+    target = stats["target"]
+    download_name = f"rollback-{target.replace('/', '_') or 'root'}.tar"
+
+    def _cleanup() -> None:
+        try:
+            os.unlink(out_name)
+        except OSError:
+            pass
+
+    from starlette.background import BackgroundTask
+
+    return FileResponse(
+        out_name,
+        media_type="application/x-tar",
+        background=BackgroundTask(_cleanup),
+        headers={
+            "X-Rollback-Target": quote(target, safe=""),
+            "X-Retain-Layers": str(stats["retain"]),
+            "X-Total-Layers": str(stats["total_layers"]),
+            "X-Member-Count": str(stats["members"]),
+            "X-Whiteout-Count": str(stats["whiteouts"]),
+            "X-Hardlink-Count": str(stats["hardlinks"]),
+            "X-Byte-Carrier-Count": str(stats["regular_primaries"]),
+            "X-Rollback-Empty": "true" if stats["empty"] else "false",
+            "Content-Disposition": (
+                f'attachment; filename="rollback.tar"; '
+                f"filename*=UTF-8''{quote(download_name)}"
+            ),
+        },
+    )
+
+
+@app.get("/sessions/{sid}/rollback")
+@app.get("/api/sessions/{sid}/rollback")
+@app.get("/sessions/{sid}/rollback.tar")
+@app.post("/sessions/{sid}/rollback")
+@app.post("/api/sessions/{sid}/rollback")
+async def session_rollback(sid: str, request: Request) -> Response:
+    if not _valid_sid(sid) or not _session_path(sid).is_dir():
+        return _error_response(404, "session_not_found", f"unknown session: {sid}", None)
+
+    directory, retain_raw = await _rollback_params(request)
+    from fastapi.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(
+        _execute_rollback, sid, directory, retain_raw
+    )
 
 
 @app.delete("/sessions/{sid}")
